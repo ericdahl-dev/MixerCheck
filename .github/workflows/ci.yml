@@ -1,0 +1,138 @@
+name: CI
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.event_name == 'pull_request' && github.ref || github.sha }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  # Which parts changed, as SoundcheckPlayer's CI sorts them: the app is anything outside docs/, .claude/, .gitignore
+  # and Markdown files. A docs-only pull request builds no app, and the one required check, "Test and build", still
+  # reports.
+  changes:
+    name: Changes
+    runs-on: ubuntu-latest
+    outputs:
+      app: ${{ steps.diff.outputs.app }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - id: diff
+        env:
+          BASE: ${{ github.event_name == 'pull_request' && github.event.pull_request.base.sha || github.event.before }}
+        run: |
+          if [ -z "$BASE" ] || ! git cat-file -e "$BASE^{commit}" 2>/dev/null; then
+            echo "No usable base; running everything."
+            echo "app=true" >> "$GITHUB_OUTPUT"; exit 0
+          fi
+          files=$(git diff --name-only "$BASE"...HEAD)
+          printf '%s\n' "$files"
+          app=false
+          if printf '%s\n' "$files" | grep -qvE '^docs/|^\.claude/|^\.gitignore$|\.md$|^$'; then app=true; fi
+          echo "app=$app" >> "$GITHUB_OUTPUT"
+          echo "app=$app"
+
+  # The repo's scripts, tested on Linux (standard library Python only), and the ShowKit pins: project.yml's
+  # exactVersion, MCShowKitVersion and any Package.swift `exact:` must name the same version. Always runs: cheap.
+  scripts:
+    name: Scripts and pins
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+      - name: Test the scripts
+        run: |
+          for test in scripts/test_*.py; do
+            echo "== $test"
+            python3 "$test"
+          done
+      - name: Check the ShowKit pins
+        run: python3 scripts/check_pins.py
+
+  # MixerCheckKit arrives in app PR 4; until then this job says so and passes, so that PR needs no CI change.
+  package-tests:
+    name: Package tests
+    needs: changes
+    if: needs.changes.outputs.app == 'true'
+    # Standard GitHub-hosted runner, free for public repositories. Never -large/-xlarge (always billed).
+    # xcode-27, not macos-26 (Xcode 26.6): from April 2027 Apple takes only builds made with the iOS 27 SDK.
+    runs-on: xcode-27
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - name: Test MixerCheckKit
+        run: |
+          if [ ! -f Packages/MixerCheckKit/Package.swift ]; then
+            echo "No Packages/MixerCheckKit yet; nothing to test."
+            exit 0
+          fi
+          cd Packages/MixerCheckKit
+          swift test
+
+  build:
+    name: App (${{ matrix.platform }})
+    needs: changes
+    if: needs.changes.outputs.app == 'true'
+    # Standard GitHub-hosted runner: free for public repositories. Never -large/-xlarge (always billed).
+    # xcode-27, not macos-26 (Xcode 26.6): from April 2027 Apple takes only builds made with the iOS 27 SDK.
+    runs-on: xcode-27
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        platform: [iOS Simulator, macOS]
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Show toolchain
+        run: |
+          xcodebuild -version
+          swift --version
+
+      - name: Generate the project
+        run: |
+          command -v xcodegen >/dev/null || brew install xcodegen
+          xcodegen generate
+
+      # Unsigned: CI only proves the app compiles. Signing happens in the release workflow, with the repo's secrets.
+      - name: Build
+        run: |
+          if [ "${{ matrix.platform }}" = "macOS" ]; then
+            destination='platform=macOS'
+          else
+            destination='generic/platform=iOS Simulator'
+          fi
+          xcodebuild -project MixerCheck.xcodeproj -scheme MixerCheck -destination "$destination" \
+            -derivedDataPath build/dd CODE_SIGN_IDENTITY=- CODE_SIGN_STYLE=Manual DEVELOPMENT_TEAM= CODE_SIGNING_REQUIRED=NO build
+
+  # The one check to require on main. It passes when every job that ran passed and the rest were skipped (a docs-only
+  # change skips the app jobs). It runs even if a job failed, so the check always reports, but a canceled run is not a
+  # pass.
+  gate:
+    name: Test and build
+    needs: [changes, scripts, package-tests, build]
+    if: ${{ !cancelled() }}
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check results
+        env:
+          CHANGES: ${{ needs.changes.result }}
+          SCRIPTS: ${{ needs.scripts.result }}
+          PACKAGE: ${{ needs.package-tests.result }}
+          BUILD: ${{ needs.build.result }}
+        run: |
+          echo "changes=$CHANGES scripts=$SCRIPTS package=$PACKAGE build=$BUILD"
+          [ "$CHANGES" = success ] || exit 1
+          [ "$SCRIPTS" = success ] || exit 1
+          for r in "$PACKAGE" "$BUILD"; do
+            case "$r" in success|skipped) ;; *) exit 1 ;; esac
+          done
