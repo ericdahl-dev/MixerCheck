@@ -58,7 +58,7 @@ jobs:
       - name: Check the ShowKit pins
         run: python3 scripts/check_pins.py
 
-  # MixerCheckKit arrives in app PR 4; until then this job says so and passes, so that PR needs no CI change.
+  # MixerCheckKit arrives in ShowKit#71 app PR 4 (Wording); until then this job says so and passes, so that PR needs no CI change.
   package-tests:
     name: Package tests
     needs: changes
@@ -113,6 +113,16 @@ jobs:
           fi
           xcodebuild -project MixerCheck.xcodeproj -scheme MixerCheck -destination "$destination" \
             -derivedDataPath build/dd CODE_SIGN_IDENTITY=- CODE_SIGN_STYLE=Manual DEVELOPMENT_TEAM= CODE_SIGNING_REQUIRED=NO build
+
+      # What App Store Connect rejects a build for (icon, privacy manifest, usage strings, encryption key, version),
+      # checked on an unsigned Release build: the iOS device build on the iOS leg, the Mac build on the macOS leg.
+      - name: Preflight (unsigned Release)
+        run: |
+          if [ "${{ matrix.platform }}" = "macOS" ]; then
+            PLATFORM=macos ./scripts/preflight.sh
+          else
+            ./scripts/preflight.sh
+          fi
 
   # The one check to require on main. It passes when every job that ran passed and the rest were skipped (a docs-only
   # change skips the app jobs). It runs even if a job failed, so the check always reports, but a canceled run is not a

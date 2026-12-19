@@ -25,7 +25,7 @@ struct RunScreen: View {
                 }
                 Section {
                     Button {
-                        // Wired up when the checks arrive (MixerCheck app PR 5).
+                        // Wired up when the checks arrive (ShowKit#71 app PR 5).
                     } label: {
                         Label("Run", systemImage: "play.fill")
                             .frame(maxWidth: .infinity)
