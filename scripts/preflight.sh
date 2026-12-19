@@ -1,0 +1,129 @@
+#!/bin/sh
+# Adapted from ericdahl-dev/ShowRecorder scripts/preflight.sh, without ShowRecorder's Live Activity and watch app checks.
+# Checks what App Store Connect rejects a build for, before any upload: icon, privacy manifest,
+# export compliance, usage strings and version numbers.
+#   scripts/preflight.sh                  builds an unsigned iOS Release app, then checks it
+#   PLATFORM=macos scripts/preflight.sh   the same for the Mac app
+#   scripts/preflight.sh Some.xcarchive   checks an archive (or a .app) you already have, iOS or Mac
+# BUILD_NUMBER sets CURRENT_PROJECT_VERSION for the build, so no file is edited.
+set -eu
+cd "$(dirname "$0")/.."
+
+fail=0
+bad() { echo "FAIL: $1"; fail=1; }
+ok() { echo "ok:   $1"; }
+
+target="${1:-}"
+if [ -z "$target" ]; then
+  DD="${DERIVED_DATA:-build/dd-preflight}"
+  if [ "${PLATFORM:-ios}" = macos ]; then
+    destination='generic/platform=macOS'; products=Release
+  else
+    destination='generic/platform=iOS'; products=Release-iphoneos
+  fi
+  echo "== Building $destination Release (unsigned)"
+  [ -d MixerCheck.xcodeproj ] || xcodegen generate
+  xcodebuild -quiet -project MixerCheck.xcodeproj -scheme MixerCheck -configuration Release \
+    -destination "$destination" -derivedDataPath "$DD" CODE_SIGNING_ALLOWED=NO \
+    ${BUILD_NUMBER:+CURRENT_PROJECT_VERSION="$BUILD_NUMBER"} build
+  target="$DD/Build/Products/$products/MixerCheck.app"
+fi
+case "$target" in
+  *.xcarchive) app=$(ls -d "$target"/Products/Applications/*.app | head -n 1) ;;
+  *) app="$target" ;;
+esac
+[ -d "$app" ] || { echo "No app found at $target"; exit 2; }
+echo "== Checking $app"
+
+# A Mac app keeps its Info.plist and resources under Contents/.
+if [ -f "$app/Contents/Info.plist" ]; then
+  mac=1; plist="$app/Contents/Info.plist"; resources="$app/Contents/Resources"
+else
+  mac=0; plist="$app/Info.plist"; resources="$app"
+fi
+read_key() { /usr/libexec/PlistBuddy -c "Print :$1" "$plist" 2>/dev/null || true; }
+
+version=$(read_key CFBundleShortVersionString)
+build=$(read_key CFBundleVersion)
+case "$version" in ''|*'$('*) bad "CFBundleShortVersionString is '$version'" ;; *) ok "version $version" ;; esac
+if echo "$build" | grep -Eq '^[0-9]+(\.[0-9]+){0,2}$'; then ok "build number $build"; else bad "CFBundleVersion is '$build' (must be 1 to 3 dot-separated whole numbers)"; fi
+
+compliance=$(read_key ITSAppUsesNonExemptEncryption)
+if [ "$compliance" = "false" ] || [ "$compliance" = "true" ]; then
+  ok "ITSAppUsesNonExemptEncryption = $compliance"
+else
+  bad "ITSAppUsesNonExemptEncryption is missing from Info.plist"
+fi
+
+for key in NSMicrophoneUsageDescription NSLocalNetworkUsageDescription; do
+  [ -n "$(read_key $key)" ] && ok "$key present" || bad "$key is missing"
+done
+
+manifest="$resources/PrivacyInfo.xcprivacy"
+if [ -f "$manifest" ]; then
+  plutil -lint "$manifest" >/dev/null && ok "privacy manifest is valid" || bad "privacy manifest is not a valid plist"
+  [ "$(/usr/libexec/PlistBuddy -c 'Print :NSPrivacyAccessedAPITypes' "$manifest" 2>/dev/null | grep -c NSPrivacyAccessedAPIType)" -gt 0 ] \
+    && ok "privacy manifest declares required-reason APIs" || bad "privacy manifest declares no required-reason APIs"
+else
+  bad "PrivacyInfo.xcprivacy is not in the app bundle"
+fi
+
+if [ $mac = 1 ]; then
+  if [ -n "$(read_key CFBundleIconName)" ] && [ -f "$resources/Assets.car" ]; then
+    ok "Mac app icon compiled into Assets.car"
+  else
+    bad "no compiled Mac app icon (CFBundleIconName or Assets.car missing)"
+  fi
+  # The Mac App Store refuses an upload without a category or without the App Sandbox.
+  [ -n "$(read_key LSApplicationCategoryType)" ] && ok "LSApplicationCategoryType = $(read_key LSApplicationCategoryType)" \
+    || bad "LSApplicationCategoryType is missing (the Mac App Store needs it)"
+  # An unsigned build is still ad hoc (linker) signed on Apple silicon, with no entitlements.
+  if codesign -dvv "$app" 2>&1 | grep -q '^Authority='; then
+    codesign -d --entitlements - --xml "$app" 2>/dev/null | grep -q 'com.apple.security.app-sandbox</key><true/>' \
+      && ok "signed with the App Sandbox" || bad "signed without com.apple.security.app-sandbox"
+  else
+    echo "skip: App Sandbox check (the app is not signed)"
+  fi
+elif /usr/libexec/PlistBuddy -c 'Print :CFBundleIcons:CFBundlePrimaryIcon' "$plist" >/dev/null 2>&1 && [ -f "$app/Assets.car" ]; then
+  ok "app icon compiled into Assets.car"
+else
+  bad "no compiled app icon (CFBundleIcons or Assets.car missing)"
+fi
+
+# MixerCheck asks for no Bonjour services and runs nothing in the background (ShowKit#71), and names the ShowKit
+# version it is pinned to, for its report.
+[ -z "$(read_key NSBonjourServices)" ] && ok "no NSBonjourServices" || bad "NSBonjourServices is set (MixerCheck asks for none)"
+[ -z "$(read_key UIBackgroundModes)" ] && ok "no UIBackgroundModes" || bad "UIBackgroundModes is set (MixerCheck has none)"
+showkit=$(read_key MCShowKitVersion)
+if echo "$showkit" | grep -Eq '^[0-9]+\.[0-9]+\.[0-9]+$'; then ok "MCShowKitVersion = $showkit"; else bad "MCShowKitVersion is '$showkit'"; fi
+
+# Every framework in an archive needs its dSYM, matched by UUID, or App Store Connect warns "Upload Symbols
+# Failed" and crashes inside it can't be symbolicated (Sentry.framework, v1.3.2). Only an archive has dSYMs.
+case "$target" in
+  *.xcarchive)
+    if [ "$mac" = 1 ]; then frameworks="$app/Contents/Frameworks"; else frameworks="$app/Frameworks"; fi
+    dsym_uuids=$(find "$target/dSYMs" -name '*.dSYM' -exec dwarfdump --uuid {} \; 2>/dev/null | awk '{print $2}')
+    for fw in "$frameworks"/*.framework; do
+      [ -d "$fw" ] || continue
+      name=$(basename "$fw" .framework)
+      binary="$fw/$name"; [ -f "$binary" ] || binary="$fw/Versions/A/$name"
+      missing=""
+      for uuid in $(dwarfdump --uuid "$binary" 2>/dev/null | awk '{print $2}'); do
+        echo "$dsym_uuids" | grep -qx "$uuid" || missing="$missing $uuid"
+      done
+      [ -z "$missing" ] && ok "$name.framework has its dSYM" || bad "$name.framework has no dSYM in the archive for:$missing"
+    done
+    ;;
+esac
+
+# The 1024 px App Store icon must be square and have no transparency.
+for icon in App/Assets.xcassets/AppIcon.appiconset/icon-ios-1024.png; do
+  name=$(basename "$icon")
+  w=$(sips -g pixelWidth "$icon" | awk '/pixelWidth/ {print $2}')
+  h=$(sips -g pixelHeight "$icon" | awk '/pixelHeight/ {print $2}')
+  alpha=$(sips -g hasAlpha "$icon" | awk '/hasAlpha/ {print $2}')
+  [ "$w" = 1024 ] && [ "$h" = 1024 ] && ok "$name is 1024x1024" || bad "$name is ${w}x${h}, needs 1024x1024"
+  [ "$alpha" = "no" ] && ok "$name has no transparency" || bad "$name has an alpha channel"
+done
+
+[ "$fail" = 0 ] && echo "== Preflight passed" || { echo "== Preflight failed"; exit 1; }

@@ -1,0 +1,220 @@
+name: Release
+
+# Tag a version (v0.1.0, …) on main to archive MixerCheck for iOS and for macOS, sign both and upload them to
+# TestFlight. Adapted from ShowRecorder's and SoundcheckPlayer's release workflows, with the same secrets (copied from
+# Infisical, showrecorder prod) and the same fixed Apple Distribution and Mac Installer certificates, so no run creates
+# a certificate. Pull requests and forks never run this: it only fires on a tag pushed to this repository.
+#
+# TestFlight only (ShowKit#71): nothing here submits a build for App Review or Beta App Review, or adds external
+# testers or groups. A tag whose annotated message contains [internal] goes to the internal TestFlight group(s); any
+# other tag is uploaded with its What to Test and added to no group (scripts/testflight_notes.py).
+on:
+  push:
+    tags: ['v[0-9]+.[0-9]+.[0-9]+']
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  testflight:
+    name: TestFlight (${{ matrix.platform }})
+    if: github.repository == 'ericdahl-dev/MixerCheck'
+    strategy:
+      # A Mac problem never stops the iPhone and iPad build, and the other way round.
+      fail-fast: false
+      matrix:
+        include:
+          - platform: ios
+            destination: generic/platform=iOS
+            profile_type: IOS_APP_STORE
+            profile_name: MixerCheck CI App Store
+            asc_platform: IOS
+          - platform: macos
+            destination: generic/platform=macOS
+            profile_type: MAC_APP_STORE
+            profile_name: MixerCheck CI Mac App Store
+            asc_platform: MAC_OS
+    # Standard GitHub-hosted runner. Never -large/-xlarge (always billed).
+    # xcode-27, not macos-26 (Xcode 26.6): from April 2027 Apple takes only builds made with the iOS 27 SDK.
+    runs-on: xcode-27
+    timeout-minutes: 60
+    env:
+      # Secrets this workflow needs, by name only; see docs/DEVELOPING.md "Releasing to TestFlight".
+      ASC_KEY_ID: ${{ secrets.ASC_KEY_ID }}
+      ASC_ISSUER_ID: ${{ secrets.ASC_ISSUER_ID }}
+      DEVELOPMENT_TEAM: ${{ secrets.DEVELOPMENT_TEAM }}
+      BUNDLE_ID: dev.ericdahl.MixerCheck
+      PROFILE_NAME: ${{ matrix.profile_name }}
+      PROFILE_TYPE: ${{ matrix.profile_type }}
+      PLATFORM: ${{ matrix.asc_platform }}
+      HAS_MAC_INSTALLER_CERT: ${{ secrets.MAC_INSTALLER_CERT_P12_BASE64 != '' }}
+    steps:
+      # A missing installer certificate fails the Mac job (the iPhone and iPad build still uploads, fail-fast is off)
+      # instead of skipping it quietly.
+      - name: Check the Mac installer certificate
+        if: matrix.platform == 'macos' && env.HAS_MAC_INSTALLER_CERT != 'true'
+        run: |
+          echo "::error::No Mac upload: add MAC_INSTALLER_CERT_P12_BASE64 and MAC_INSTALLER_CERT_PASSWORD (see docs/DEVELOPING.md)."
+          exit 1
+
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Check the tag
+        run: |
+          # Only from main, so a stray tag on a feature branch can't ship.
+          if ! git merge-base --is-ancestor "$GITHUB_SHA" origin/main; then
+            echo "::error::Tag ${GITHUB_REF_NAME} is not on main. Tag a commit that has been merged."
+            exit 1
+          fi
+          # Re-running a tag gets a new, higher build number. The marketing version is the tag.
+          echo "MARKETING_VERSION=${GITHUB_REF_NAME#v}" >> "$GITHUB_ENV"
+          echo "BUILD_NUMBER=${GITHUB_RUN_NUMBER}.${GITHUB_RUN_ATTEMPT}" >> "$GITHUB_ENV"
+
+      - name: Show toolchain and generate the project
+        run: |
+          xcodebuild -version
+          swift --version
+          echo "Version ${MARKETING_VERSION} (${BUILD_NUMBER})"
+          command -v xcodegen >/dev/null || brew install xcodegen
+          xcodegen generate
+
+      - name: Write the App Store Connect key
+        env:
+          ASC_KEY_P8: ${{ secrets.ASC_KEY_P8 }}
+        run: |
+          set +x
+          umask 077
+          mkdir -p "$RUNNER_TEMP/asc"
+          printf '%s\n' "$ASC_KEY_P8" > "$RUNNER_TEMP/asc/AuthKey_${ASC_KEY_ID}.p8"
+          echo "ASC_KEY_PATH=$RUNNER_TEMP/asc/AuthKey_${ASC_KEY_ID}.p8" >> "$GITHUB_ENV"
+
+      - name: Import the signing certificates
+        env:
+          DIST_CERT_P12_BASE64: ${{ secrets.DIST_CERT_P12_BASE64 }}
+          DIST_CERT_PASSWORD: ${{ secrets.DIST_CERT_PASSWORD }}
+          MAC_INSTALLER_CERT_P12_BASE64: ${{ secrets.MAC_INSTALLER_CERT_P12_BASE64 }}
+          MAC_INSTALLER_CERT_PASSWORD: ${{ secrets.MAC_INSTALLER_CERT_PASSWORD }}
+        run: |
+          set +x
+          umask 077
+          KEYCHAIN="$RUNNER_TEMP/release.keychain-db"
+          KEYCHAIN_PASSWORD="$(uuidgen)"
+          printf '%s' "$DIST_CERT_P12_BASE64" | base64 --decode > "$RUNNER_TEMP/dist.p12"
+          security create-keychain -p "$KEYCHAIN_PASSWORD" "$KEYCHAIN"
+          security set-keychain-settings -lut 3600 "$KEYCHAIN"
+          security unlock-keychain -p "$KEYCHAIN_PASSWORD" "$KEYCHAIN"
+          security import "$RUNNER_TEMP/dist.p12" -k "$KEYCHAIN" -P "$DIST_CERT_PASSWORD" -T /usr/bin/codesign -T /usr/bin/security
+          if [ "${{ matrix.platform }}" = macos ]; then
+            # The Mac upload is a signed installer package.
+            printf '%s' "$MAC_INSTALLER_CERT_P12_BASE64" | base64 --decode > "$RUNNER_TEMP/installer.p12"
+            security import "$RUNNER_TEMP/installer.p12" -k "$KEYCHAIN" -P "$MAC_INSTALLER_CERT_PASSWORD" -T /usr/bin/productbuild -T /usr/bin/security
+            rm -f "$RUNNER_TEMP/installer.p12"
+            # When the installer certificate expires (it lasts a year); an expired one stops the Mac upload.
+            security find-certificate -c "3rd Party Mac Developer Installer" -p "$KEYCHAIN" | openssl x509 -noout -enddate \
+              | sed 's/^notAfter=/Mac installer certificate expires: /' || echo "::warning::Couldn't read the Mac installer certificate's expiry"
+          fi
+          security set-key-partition-list -S apple-tool:,apple: -s -k "$KEYCHAIN_PASSWORD" "$KEYCHAIN" >/dev/null
+          security list-keychains -d user -s "$KEYCHAIN" $(security list-keychains -d user | tr -d '"')
+          rm -f "$RUNNER_TEMP/dist.p12"
+          echo "KEYCHAIN=$KEYCHAIN" >> "$GITHUB_ENV"
+          # The certificate's serial number, to find it in App Store Connect.
+          SERIAL="$(security find-certificate -c "Apple Distribution" -p "$KEYCHAIN" | openssl x509 -noout -serial | cut -d= -f2)"
+          echo "CERT_SERIAL=$SERIAL" >> "$GITHUB_ENV"
+          security find-identity -v -p codesigning "$KEYCHAIN" | sed -E 's/[0-9A-F]{40}/<hash>/'
+
+      - name: Get the App Store provisioning profile (${{ matrix.profile_type }})
+        run: |
+          set +x
+          python3 scripts/ci_profile.py | tee "$RUNNER_TEMP/profile.txt"
+
+      - name: Archive
+        run: |
+          set -o pipefail
+          xcodebuild archive \
+            -project MixerCheck.xcodeproj -scheme MixerCheck -configuration Release \
+            -destination '${{ matrix.destination }}' \
+            -archivePath "$RUNNER_TEMP/MixerCheck.xcarchive" \
+            DEVELOPMENT_TEAM="$DEVELOPMENT_TEAM" CODE_SIGN_STYLE=Manual \
+            CODE_SIGN_IDENTITY="Apple Distribution" APP_PROFILE_NAME="$PROFILE_NAME" \
+            OTHER_CODE_SIGN_FLAGS="--keychain $KEYCHAIN" \
+            MARKETING_VERSION="$MARKETING_VERSION" CURRENT_PROJECT_VERSION="$BUILD_NUMBER" \
+            2>&1 | tee "$RUNNER_TEMP/archive.log"
+
+      - name: Check the archive before uploading
+        run: ./scripts/preflight.sh "$RUNNER_TEMP/MixerCheck.xcarchive"
+
+      - name: Upload to TestFlight
+        run: |
+          set -o pipefail
+          INSTALLER=""
+          if [ "${{ matrix.platform }}" = macos ]; then
+            INSTALLER="<key>installerSigningCertificate</key><string>3rd Party Mac Developer Installer</string>"
+          fi
+          cat > "$RUNNER_TEMP/ExportOptions.plist" <<PLIST
+          <?xml version="1.0" encoding="UTF-8"?>
+          <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+          <plist version="1.0">
+          <dict>
+            <key>method</key><string>app-store-connect</string>
+            <key>destination</key><string>upload</string>
+            <key>signingStyle</key><string>manual</string>
+            <key>signingCertificate</key><string>Apple Distribution</string>
+            ${INSTALLER}
+            <key>provisioningProfiles</key>
+            <dict><key>${BUNDLE_ID}</key><string>${PROFILE_NAME}</string></dict>
+            <key>teamID</key><string>${DEVELOPMENT_TEAM}</string>
+            <key>uploadSymbols</key><true/>
+            <key>manageAppVersionAndBuildNumber</key><false/>
+          </dict>
+          </plist>
+          PLIST
+          xcodebuild -exportArchive \
+            -archivePath "$RUNNER_TEMP/MixerCheck.xcarchive" \
+            -exportOptionsPlist "$RUNNER_TEMP/ExportOptions.plist" \
+            -exportPath "$RUNNER_TEMP/export" \
+            -authenticationKeyPath "$ASC_KEY_PATH" \
+            -authenticationKeyID "$ASC_KEY_ID" \
+            -authenticationKeyIssuerID "$ASC_ISSUER_ID" \
+            2>&1 | tee "$RUNNER_TEMP/upload.log"
+
+      - name: Set What to Test, and send an [internal] tag to the internal testers
+        # The upload has happened; a failure here prints a warning and never fails the release.
+        # Never a review submission and never an external group (scripts/testflight_notes.py).
+        continue-on-error: true
+        env:
+          TAG: ${{ github.ref_name }}
+        run: |
+          # The checkout can leave the tag lightweight, without its message: fetch the tag itself. Only an annotated
+          # tag has a message of its own (a lightweight one would read its commit's). If the fetch fails, the build is
+          # added to no group, which is also what an unmarked tag gets.
+          TAG_MESSAGE=""
+          if ! git fetch --force origin "refs/tags/$TAG:refs/tags/$TAG"; then
+            echo "::warning::Couldn't read the tag's message; the build is added to no TestFlight group."
+          elif [ "$(git for-each-ref --format='%(objecttype)' "refs/tags/$TAG")" = tag ]; then
+            TAG_MESSAGE="$(git for-each-ref --format='%(contents)' "refs/tags/$TAG")"
+          fi
+          TAG_MESSAGE="$TAG_MESSAGE" python3 scripts/testflight_notes.py
+
+      - name: Remove the keys and the keychain
+        if: always()
+        run: |
+          rm -rf "$RUNNER_TEMP/asc" "$RUNNER_TEMP/dist.p12" "$RUNNER_TEMP/installer.p12"
+          [ -n "$KEYCHAIN" ] && security delete-keychain "$KEYCHAIN" || true
+          rm -f ~/Library/MobileDevice/Provisioning\ Profiles/*.mobileprovision ~/Library/MobileDevice/Provisioning\ Profiles/*.provisionprofile || true
+          rm -f ~/Library/Developer/Xcode/UserData/Provisioning\ Profiles/*.mobileprovision ~/Library/Developer/Xcode/UserData/Provisioning\ Profiles/*.provisionprofile || true
+
+      - name: Keep the logs when something failed
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-logs-${{ matrix.platform }}
+          path: |
+            ${{ runner.temp }}/archive.log
+            ${{ runner.temp }}/upload.log
+          retention-days: 14
