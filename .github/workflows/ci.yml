@@ -58,7 +58,7 @@ jobs:
       - name: Check the ShowKit pins
         run: python3 scripts/check_pins.py
 
-  # MixerCheckKit arrives in app PR 4; until then this job says so and passes, so that PR needs no CI change.
+  # MixerCheckKit arrives in ShowKit#71 app PR 4 (Wording); until then this job says so and passes, so that PR needs no CI change.
   package-tests:
     name: Package tests
     needs: changes

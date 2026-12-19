@@ -28,8 +28,9 @@ MixerCheck is TestFlight only: it is never submitted to the App Store, and nothi
 Review or Beta App Review, or adds external testers or groups. **Never push a tag without Eric's OK** (asked through
 the showrecorder-ob2 session): a tag uploads a build.
 
-The App Store Connect app record is `MixerCheck`, bundle ID `dev.ericdahl.MixerCheck`, Apple ID `0000000000`
-(a placeholder until the record exists), team `5HR8E5CWR7`, with the iOS and macOS platforms.
+The App Store Connect app record is named "Mixer Check" (with a space; the app and bundle are `MixerCheck`): bundle
+ID `dev.ericdahl.MixerCheck`, Apple ID `6849641628`, SKU `MIXERCHECK`, team `5HR8E5CWR7`, with the iOS and macOS
+platforms.
 
 Tag a version on `main` with an annotated tag. `[internal]` in its message sends the build to the internal TestFlight
 group(s):
@@ -65,10 +66,9 @@ project `showrecorder`, `prod`): `ASC_KEY_ID`, `ASC_ISSUER_ID`, `ASC_KEY_P8`, `D
 `DIST_CERT_P12_BASE64`, `DIST_CERT_PASSWORD`, `MAC_INSTALLER_CERT_P12_BASE64`, `MAC_INSTALLER_CERT_PASSWORD`. The
 key must be an **Admin** App Store Connect key, because `ci_profile.py` creates profiles. Never print one.
 
-Before the first tag, in App Store Connect and the developer account:
+Before the first tag, in App Store Connect and the developer account (the bundle ID and the app record "Mixer Check"
+already exist, since 2026-12-19):
 
-- register the bundle ID `dev.ericdahl.MixerCheck` (it is used for both iOS and macOS);
-- create the app record `MixerCheck` with that bundle ID, add the macOS platform, and put its Apple ID above;
 - create an internal TestFlight group with Eric's testers;
 - add the eight secrets to this repo.
 
