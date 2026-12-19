@@ -1,0 +1,74 @@
+# MixerCheck (ShowKit#71). Generate the Xcode project with `xcodegen generate`; it isn't committed (CI generates it too).
+name: MixerCheck
+options:
+  bundleIdPrefix: dev.ericdahl
+  deploymentTarget:
+    iOS: "26.0"
+    macOS: "26.0"
+  createIntermediateGroups: true
+
+packages:
+  # Shared with ShowRecorder and SoundcheckPlayer, pinned exactly. Keep this, MCShowKitVersion below and any
+  # Package.swift `exact:` pin the same (scripts/check_pins.py checks them in CI).
+  ShowKit:
+    url: https://github.com/ericdahl-dev/ShowKit
+    exactVersion: 0.7.3
+
+settings:
+  base:
+    SWIFT_VERSION: "6.0"
+    MARKETING_VERSION: "0.1.0"
+    CURRENT_PROJECT_VERSION: "1"
+    DEVELOPMENT_TEAM: 5HR8E5CWR7
+
+targets:
+  MixerCheck:
+    type: application
+    supportedDestinations: [iOS, macOS]
+    sources:
+      # Includes App/PrivacyInfo.xcprivacy, the privacy manifest, as a resource on iOS and macOS.
+      - path: App
+    dependencies:
+      # Only AudioIO for now; the diagnostics (MixerDiagnostics, ShowKit 0.8.0) come in a later PR.
+      - package: ShowKit
+        product: AudioIO
+    entitlements:
+      path: App/MixerCheck.entitlements
+      properties:
+        com.apple.security.app-sandbox: true
+        # The USB audio checks listen to the mixer's inputs.
+        com.apple.security.device.audio-input: true
+        # The network checks find the mixer and read it over the Mixer Link.
+        com.apple.security.network.client: true
+    info:
+      path: App/Info.plist
+      properties:
+        CFBundleDisplayName: MixerCheck
+        CFBundleShortVersionString: $(MARKETING_VERSION)
+        CFBundleVersion: $(CURRENT_PROJECT_VERSION)
+        ITSAppUsesNonExemptEncryption: false
+        LSApplicationCategoryType: public.app-category.music
+        # The ShowKit version this build is pinned to, for the report. Same as exactVersion above.
+        MCShowKitVersion: 0.7.3
+        NSMicrophoneUsageDescription: MixerCheck listens to your mixer's USB inputs for a few seconds to see which channels carry signal. Nothing is recorded or kept.
+        NSLocalNetworkUsageDescription: MixerCheck finds your mixer on the local network and reads its channel names, to check that ShowRecorder and SoundcheckPlayer can work with it.
+        UILaunchScreen: {}
+        UISupportedInterfaceOrientations:
+          - UIInterfaceOrientationPortrait
+          - UIInterfaceOrientationLandscapeLeft
+          - UIInterfaceOrientationLandscapeRight
+        UISupportedInterfaceOrientations~ipad:
+          - UIInterfaceOrientationPortrait
+          - UIInterfaceOrientationPortraitUpsideDown
+          - UIInterfaceOrientationLandscapeLeft
+          - UIInterfaceOrientationLandscapeRight
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: dev.ericdahl.MixerCheck
+        ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
+        # The release workflow signs by hand with the profile it names; local builds sign automatically.
+        PROVISIONING_PROFILE_SPECIFIER: $(APP_PROFILE_NAME)
+        TARGETED_DEVICE_FAMILY: "1,2"
+        GENERATE_INFOPLIST_FILE: false
+        CODE_SIGN_STYLE: Automatic
+        ENABLE_HARDENED_RUNTIME: true
